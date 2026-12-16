@@ -20,7 +20,7 @@ services:
       - DOWNLOAD_DIR=/app/downloads
       - USE_X_FORWARDED_FOR=false
       # Rate limiting stays OFF for local Docker (the app defaults to false).
-      # Only online deployments enable it, e.g. render.yaml sets it to true.
+      # Online deployments enable it by setting RATE_LIMIT_ENABLED=true.
       # - RATE_LIMIT_ENABLED=true
       # - DEFAULT_RATE_LIMIT=60 per minute, 3600 per hour
     volumes:

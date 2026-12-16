@@ -8,6 +8,7 @@ from url_validator import (
 )
 from rate_limiter import get_client_ip, create_limiter
 import yt_dlp
+import copy
 import os
 import uuid
 import zipfile
@@ -63,6 +64,7 @@ DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "300"))
 PORT = int(os.environ.get("PORT", "5000"))
 BITRATE = os.environ.get("BITRATE", "192")
 JOB_TTL_SECONDS = int(os.environ.get("JOB_TTL_SECONDS", "3600"))
+INFO_CACHE_TTL_SECONDS = int(os.environ.get("INFO_CACHE_TTL_SECONDS", "300"))
 RATE_LIMIT_ENABLED = os.environ.get("RATE_LIMIT_ENABLED", "false").lower() == "true"
 
 # Thread pool for downloads
@@ -76,6 +78,11 @@ jobs_lock = threading.Lock()
 download_history = defaultdict(list)
 history_lock = threading.Lock()
 
+# Cache extracted info so /api/info, /api/download, and the worker share one
+# yt-dlp extraction for the same URL.
+info_cache = {}
+info_cache_lock = threading.Lock()
+
 
 def sanitize_filename(filename):
     """Remove invalid characters from filename"""
@@ -86,9 +93,85 @@ def sanitize_filename(filename):
     return filename
 
 
+def _info_cache_key(url):
+    if is_playlist_url(url):
+        return normalize_playlist_url(url)
+    return url
+
+
+def _prune_info_cache_locked(now):
+    if INFO_CACHE_TTL_SECONDS <= 0:
+        info_cache.clear()
+        return
+    expired = [
+        key
+        for key, entry in info_cache.items()
+        if now - entry["timestamp"] > INFO_CACHE_TTL_SECONDS
+    ]
+    for key in expired:
+        del info_cache[key]
+
+
+def clear_expired_info_cache():
+    """Remove cached info entries older than the cache TTL."""
+    with info_cache_lock:
+        _prune_info_cache_locked(time.time())
+
+
+def get_cached_info(url):
+    """Return a copy of cached info for a URL, or None if missing/expired."""
+    if INFO_CACHE_TTL_SECONDS <= 0:
+        return None
+
+    key = _info_cache_key(url)
+    now = time.time()
+    with info_cache_lock:
+        entry = info_cache.get(key)
+        if entry is None:
+            return None
+        if now - entry["timestamp"] > INFO_CACHE_TTL_SECONDS:
+            del info_cache[key]
+            return None
+        return copy.deepcopy(entry["info"])
+
+
+def cache_info(url, info):
+    """Store extracted info for later reuse by other requests/workers."""
+    if INFO_CACHE_TTL_SECONDS <= 0 or info is None:
+        return
+    now = time.time()
+    with info_cache_lock:
+        _prune_info_cache_locked(now)
+        info_cache[_info_cache_key(url)] = {
+            "info": copy.deepcopy(info),
+            "timestamp": now,
+        }
+
+
+def invalidate_cached_info(url):
+    """Remove cached info for a URL after a failed download attempt."""
+    with info_cache_lock:
+        info_cache.pop(_info_cache_key(url), None)
+
+
+def extract_info_cached(url):
+    """Extract video/playlist info once and reuse it for downloads."""
+    cached = get_cached_info(url)
+    if cached is not None:
+        return cached
+
+    with yt_dlp.YoutubeDL(get_info_opts()) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if info is not None:
+        cache_info(url, info)
+    return info
+
+
 def clean_old_downloads():
     """Clean downloads and jobs older than TTL"""
     current_time = time.time()
+    clear_expired_info_cache()
 
     # Clean files
     for file in DOWNLOAD_FOLDER.glob("*"):
@@ -198,6 +281,7 @@ def get_ydl_opts(output_path=None):
 def get_info_opts():
     """Get yt-dlp options for info extraction"""
     return {
+        "format": "bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
@@ -270,7 +354,7 @@ def find_mp3(directory):
     return None
 
 
-def download_single_video(url, job_id, client_ip):
+def download_single_video(url, job_id, client_ip, cached_info=None):
     """Download a single video in background"""
     try:
         with jobs_lock:
@@ -282,7 +366,29 @@ def download_single_video(url, job_id, client_ip):
             ydl_opts = get_ydl_opts(temp_path / "%(title)s.%(ext)s")
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                video_info = ydl.extract_info(url, download=True)
+                video_info = None
+                if cached_info:
+                    try:
+                        ydl.process_info(copy.deepcopy(cached_info))
+                        if find_mp3(temp_path):
+                            video_info = cached_info
+                    except Exception as e:
+                        logger.warning(
+                            f"Cached info download failed for job {job_id}: {str(e)}"
+                        )
+
+                if video_info is None:
+                    if cached_info:
+                        invalidate_cached_info(url)
+                        for file in temp_path.iterdir():
+                            try:
+                                if file.is_file():
+                                    file.unlink()
+                            except OSError as e:
+                                logger.warning(
+                                    f"Could not clean temp file {file}: {str(e)}"
+                                )
+                    video_info = ydl.extract_info(url, download=True)
 
                 if video_info:
                     title = sanitize_filename(video_info.get("title", "video"))
@@ -312,104 +418,104 @@ def download_single_video(url, job_id, client_ip):
             download_jobs[job_id]["error"] = "Download failed"
 
 
-def download_playlist(url, job_id, client_ip):
+def download_playlist(url, job_id, client_ip, playlist_info=None):
     """Download a playlist in background"""
     try:
         with jobs_lock:
             download_jobs[job_id]["status"] = "processing"
             download_jobs[job_id]["progress"] = 0
 
-        # Get playlist info
-        with yt_dlp.YoutubeDL(get_info_opts()) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = playlist_info if playlist_info is not None else extract_info_cached(url)
 
-            if not info or "entries" not in info:
-                with jobs_lock:
-                    download_jobs[job_id]["status"] = "failed"
-                    download_jobs[job_id]["error"] = "Invalid playlist"
-                return
+        if not info or "entries" not in info:
+            with jobs_lock:
+                download_jobs[job_id]["status"] = "failed"
+                download_jobs[job_id]["error"] = "Invalid playlist"
+            return
 
-            total_videos = len(info["entries"])
-            if total_videos > MAX_PLAYLIST_SIZE:
-                with jobs_lock:
-                    download_jobs[job_id]["status"] = "failed"
-                    download_jobs[job_id][
-                        "error"
-                    ] = f"Playlist too large. Maximum {MAX_PLAYLIST_SIZE} videos"
-                return
+        total_videos = len(info["entries"])
+        if total_videos > MAX_PLAYLIST_SIZE:
+            with jobs_lock:
+                download_jobs[job_id]["status"] = "failed"
+                download_jobs[job_id][
+                    "error"
+                ] = f"Playlist too large. Maximum {MAX_PLAYLIST_SIZE} videos"
+            return
 
-            playlist_title = sanitize_filename(info.get("title", "playlist"))
-            downloaded_files = []
+        playlist_title = sanitize_filename(info.get("title", "playlist"))
+        downloaded_files = []
 
-            for i, entry in enumerate(info["entries"]):
-                video_url = entry.get("url") or entry.get("webpage_url")
-                if not video_url:
-                    continue
+        for i, entry in enumerate(info["entries"]):
+            if not entry:
+                continue
+            video_url = entry.get("url") or entry.get("webpage_url")
+            if not video_url:
+                continue
 
-                with jobs_lock:
-                    download_jobs[job_id]["progress"] = (i / total_videos) * 100
-                    download_jobs[job_id]["current_video"] = i + 1
-                    download_jobs[job_id]["total_videos"] = total_videos
+            with jobs_lock:
+                download_jobs[job_id]["progress"] = (i / total_videos) * 100
+                download_jobs[job_id]["current_video"] = i + 1
+                download_jobs[job_id]["total_videos"] = total_videos
 
-                try:
-                    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as temp_dir:
-                        temp_path = Path(temp_dir)
-                        ydl_opts = get_ydl_opts(temp_path / "%(title)s.%(ext)s")
-                        ydl_opts["noplaylist"] = True
+            try:
+                with tempfile.TemporaryDirectory(dir=TEMP_DIR) as temp_dir:
+                    temp_path = Path(temp_dir)
+                    ydl_opts = get_ydl_opts(temp_path / "%(title)s.%(ext)s")
+                    ydl_opts["noplaylist"] = True
 
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl_video:
-                            video_info = ydl_video.extract_info(
-                                video_url, download=True
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl_video:
+                        video_info = ydl_video.extract_info(
+                            video_url, download=True
+                        )
+
+                        if video_info:
+                            title = sanitize_filename(
+                                video_info.get("title", f"video_{i}")
                             )
+                            mp3_file = find_mp3(temp_path)
 
-                            if video_info:
-                                title = sanitize_filename(
-                                    video_info.get("title", f"video_{i}")
+                            if mp3_file:
+                                final_path = (
+                                    DOWNLOAD_FOLDER
+                                    / f"{uuid.uuid4().hex}_{title}.mp3"
                                 )
-                                mp3_file = find_mp3(temp_path)
+                                shutil.move(str(mp3_file), str(final_path))
+                                downloaded_files.append(
+                                    {"title": title, "file": str(final_path)}
+                                )
+            except Exception as e:
+                logger.error(f"Error downloading video {i}: {str(e)}")
+                continue
 
-                                if mp3_file:
-                                    final_path = (
-                                        DOWNLOAD_FOLDER
-                                        / f"{uuid.uuid4().hex}_{title}.mp3"
-                                    )
-                                    shutil.move(str(mp3_file), str(final_path))
-                                    downloaded_files.append(
-                                        {"title": title, "file": str(final_path)}
-                                    )
-                except Exception as e:
-                    logger.error(f"Error downloading video {i}: {str(e)}")
-                    continue
+        if not downloaded_files:
+            with jobs_lock:
+                download_jobs[job_id]["status"] = "failed"
+                download_jobs[job_id]["error"] = "No videos could be downloaded"
+            return
 
-            if not downloaded_files:
-                with jobs_lock:
-                    download_jobs[job_id]["status"] = "failed"
-                    download_jobs[job_id]["error"] = "No videos could be downloaded"
-                return
+        # Create zip if multiple files
+        if len(downloaded_files) > 1:
+            zip_path = DOWNLOAD_FOLDER / f"{uuid.uuid4().hex}_{playlist_title}.zip"
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
+                for file_info in downloaded_files:
+                    zip_entry_name = os.path.basename(file_info["file"])
+                    if "_" in zip_entry_name:
+                        zip_entry_name = zip_entry_name.split("_", 1)[1]
+                    zip_file.write(file_info["file"], zip_entry_name)
+                    os.unlink(file_info["file"])
 
-            # Create zip if multiple files
-            if len(downloaded_files) > 1:
-                zip_path = DOWNLOAD_FOLDER / f"{uuid.uuid4().hex}_{playlist_title}.zip"
-                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
-                    for file_info in downloaded_files:
-                        zip_entry_name = os.path.basename(file_info["file"])
-                        if "_" in zip_entry_name:
-                            zip_entry_name = zip_entry_name.split("_", 1)[1]
-                        zip_file.write(file_info["file"], zip_entry_name)
-                        os.unlink(file_info["file"])
+            with jobs_lock:
+                download_jobs[job_id]["status"] = "completed"
+                download_jobs[job_id]["file"] = str(zip_path)
+                download_jobs[job_id]["filename"] = f"{playlist_title}.zip"
+        else:
+            file_info = downloaded_files[0]
+            with jobs_lock:
+                download_jobs[job_id]["status"] = "completed"
+                download_jobs[job_id]["file"] = file_info["file"]
+                download_jobs[job_id]["filename"] = f"{file_info['title']}.mp3"
 
-                with jobs_lock:
-                    download_jobs[job_id]["status"] = "completed"
-                    download_jobs[job_id]["file"] = str(zip_path)
-                    download_jobs[job_id]["filename"] = f"{playlist_title}.zip"
-            else:
-                file_info = downloaded_files[0]
-                with jobs_lock:
-                    download_jobs[job_id]["status"] = "completed"
-                    download_jobs[job_id]["file"] = file_info["file"]
-                    download_jobs[job_id]["filename"] = f"{file_info['title']}.mp3"
-
-            record_download(client_ip)
+        record_download(client_ip)
 
     except Exception as e:
         logger.error(f"Playlist download error for job {job_id}: {str(e)}")
@@ -432,51 +538,53 @@ def get_video_info():
     if not url:
         return jsonify({"error": "URL is required"}), 400
 
+    if is_playlist_url(url):
+        url = normalize_playlist_url(url)
+
     is_valid, error_message = validate_youtube_url(url)
     if not is_valid:
         return jsonify({"error": error_message}), 400
 
     try:
-        with yt_dlp.YoutubeDL(get_info_opts()) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = extract_info_cached(url)
 
-            if info is None:
-                return jsonify({"error": "Could not fetch video information"}), 500
+        if info is None:
+            return jsonify({"error": "Could not fetch video information"}), 500
 
-            if "entries" in info and info.get("_type") == "playlist":
-                total_videos = len(info["entries"])
-                is_limited = total_videos > MAX_PLAYLIST_SIZE
+        if "entries" in info and info.get("_type") == "playlist":
+            total_videos = len(info["entries"])
+            is_limited = total_videos > MAX_PLAYLIST_SIZE
 
-                videos = []
-                for entry in info["entries"][:10]:
-                    if entry:
-                        videos.append(
-                            {
-                                "title": entry.get("title", "Unknown"),
-                                "duration": entry.get("duration", 0),
-                            }
-                        )
+            videos = []
+            for entry in info["entries"][:10]:
+                if entry:
+                    videos.append(
+                        {
+                            "title": entry.get("title", "Unknown"),
+                            "duration": entry.get("duration", 0),
+                        }
+                    )
 
-                return jsonify(
-                    {
-                        "type": "playlist",
-                        "title": info.get("title", "Unknown Playlist"),
-                        "count": total_videos,
-                        "is_limited": is_limited,
-                        "max_allowed": MAX_PLAYLIST_SIZE,
-                        "videos": videos,
-                    }
-                )
-            else:
-                return jsonify(
-                    {
-                        "type": "video",
-                        "title": info.get("title", "Unknown"),
-                        "duration": info.get("duration", 0),
-                        "thumbnail": info.get("thumbnail", ""),
-                        "uploader": info.get("uploader", "Unknown"),
-                    }
-                )
+            return jsonify(
+                {
+                    "type": "playlist",
+                    "title": info.get("title", "Unknown Playlist"),
+                    "count": total_videos,
+                    "is_limited": is_limited,
+                    "max_allowed": MAX_PLAYLIST_SIZE,
+                    "videos": videos,
+                }
+            )
+        else:
+            return jsonify(
+                {
+                    "type": "video",
+                    "title": info.get("title", "Unknown"),
+                    "duration": info.get("duration", 0),
+                    "thumbnail": info.get("thumbnail", ""),
+                    "uploader": info.get("uploader", "Unknown"),
+                }
+            )
 
     except Exception as e:
         logger.error(f"Info error: {str(e)}")
@@ -523,25 +631,33 @@ def download_video():
 
     # Determine if playlist and submit to executor
     try:
-        with yt_dlp.YoutubeDL(get_info_opts()) as ydl:
-            info = ydl.extract_info(url, download=False)
-            is_playlist = "entries" in info and info.get("_type") == "playlist"
+        info = extract_info_cached(url)
+        if info is None:
+            with jobs_lock:
+                del download_jobs[job_id]
+            return jsonify({"error": "Could not fetch video information"}), 500
 
-            if is_playlist:
-                if len(info["entries"]) > MAX_PLAYLIST_SIZE:
-                    with jobs_lock:
-                        del download_jobs[job_id]
-                    return (
-                        jsonify(
-                            {
-                                "error": f"Playlist too large. Maximum {MAX_PLAYLIST_SIZE} videos"
-                            }
-                        ),
-                        400,
-                    )
-                download_executor.submit(download_playlist, url, job_id, client_ip)
-            else:
-                download_executor.submit(download_single_video, url, job_id, client_ip)
+        is_playlist = "entries" in info and info.get("_type") == "playlist"
+
+        if is_playlist:
+            if len(info["entries"]) > MAX_PLAYLIST_SIZE:
+                with jobs_lock:
+                    del download_jobs[job_id]
+                return (
+                    jsonify(
+                        {
+                            "error": f"Playlist too large. Maximum {MAX_PLAYLIST_SIZE} videos"
+                        }
+                    ),
+                    400,
+                )
+            download_executor.submit(
+                download_playlist, url, job_id, client_ip, info
+            )
+        else:
+            download_executor.submit(
+                download_single_video, url, job_id, client_ip, info
+            )
 
     except Exception as e:
         logger.error(f"Error submitting download: {str(e)}")
