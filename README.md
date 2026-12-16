@@ -49,9 +49,10 @@ Copy `.env.example` to `.env` and adjust as needed:
 - `MAX_CONCURRENT_DOWNLOADS`: Concurrent download workers (default: 3)
 - `DOWNLOAD_TIMEOUT`: Download timeout in seconds (default: 300)
 - `BITRATE`: MP3 bitrate in kbps (default: 192)
+- `INFO_CACHE_TTL_SECONDS`: How long one yt-dlp info result is shared by `/api/info`, `/api/download`, and the worker in seconds (default: 300; 0 disables the cache)
 - `PORT`: Application port (default: 5000)
 - `DOWNLOAD_DIR`: Directory for finished downloads
-- `RATE_LIMIT_ENABLED`: Enable rate limiting (`true`/`false`, default: `false` for local runs and local Docker; set `true` explicitly on online deployments like Render)
+- `RATE_LIMIT_ENABLED`: Enable rate limiting (`true`/`false`, default: `false` everywhere; set `true` explicitly on online deployments like Render)
 - `DEFAULT_RATE_LIMIT`: Default limit for endpoints without an explicit one, e.g. job status polling (default: `60 per minute, 3600 per hour`)
 
 ## Tests
@@ -90,11 +91,11 @@ stricter per-endpoint limits, so polling a long download is not throttled. The
 page also honors `Retry-After` on 429 responses and resumes polling instead of
 failing.
 
-Rate limiting is **off by default**, including when running locally with Docker
-Compose, so downloads are never throttled during development. Online deployments
-must opt in explicitly: `render.yaml` sets `RATE_LIMIT_ENABLED=true` for the
-deployed service only. `python app.py` also skips limits unless the environment
-variable is set.
+Rate limiting is **off by default** for both `python app.py` and local Docker
+Compose, so downloads are never throttled during development. To enable it, set
+`RATE_LIMIT_ENABLED=true` explicitly in the environment (for Docker Compose,
+uncomment it in `docker-compose.yml` or pass it in your deployment
+environment). `/api/stats` reports whether rate limiting is enabled.
 
 > **YouTube bot check on cloud hosts:** datacenter IPs (Render, AWS, etc.) may be
 > asked to *"Sign in to confirm you're not a bot."* This is an upstream YouTube
@@ -110,6 +111,11 @@ This application implements multiple security measures:
 - Comprehensive IP validation (blocks private, loopback, link-local, reserved IPs)
 - IPv4 and IPv6 support
 - Documentation and CGNAT range blocking
+- Fetch-time DNS validation (`install_ssrf_guard()`) to block DNS rebinding
+
+### Download Access
+- Download files are only served to the IP that created the job
+- Requests from other IPs receive 403
 
 ### Rate Limiting
 - Configurable hourly and daily limits per IP

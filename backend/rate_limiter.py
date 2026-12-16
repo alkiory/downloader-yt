@@ -15,8 +15,8 @@ USE_X_FORWARDED_FOR = (
     os.environ.get("USE_X_FORWARDED_FOR", "true").lower() == "true"
 )  # Enable for Render
 # Local runs (`python app.py` and `docker compose up`) must not throttle
-# development or long downloads. Only online deployments that set this
-# explicitly (see render.yaml) enable rate limiting.
+# development or long downloads. Only online deployments that set
+# RATE_LIMIT_ENABLED=true explicitly enable rate limiting.
 RATE_LIMIT_ENABLED = os.environ.get("RATE_LIMIT_ENABLED", "false").lower() == "true"
 
 

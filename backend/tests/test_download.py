@@ -43,14 +43,19 @@ class GetYdlOptsTest(unittest.TestCase):
         self.assertTrue(opts["skip_unavailable_fragments"])
         self.assertEqual(opts["max_filesize"], app.MAX_FILE_SIZE_MB * 1024 * 1024)
 
-    def test_player_client_and_skip_list(self):
+    def test_does_not_force_player_client_or_skip_formats(self):
+        # Hardcoding old YouTube clients/formats breaks extraction when
+        # YouTube changes its streaming setup. Let yt-dlp choose defaults.
         for opts in (app.get_ydl_opts(), app.get_info_opts()):
-            yt = opts["extractor_args"]["youtube"]
-            self.assertEqual(yt["player_client"], ["android", "web"])
-            self.assertEqual(yt["skip"], ["hls", "dash", "translated_subs"])
+            self.assertNotIn("extractor_args", opts)
 
     def test_info_opts_flattens_playlist(self):
         self.assertEqual(app.get_info_opts()["extract_flat"], "in_playlist")
+
+    def test_info_opts_selects_audio_only(self):
+        # Cached info is reused by the download worker, so it must select the
+        # same audio-only format as the download options.
+        self.assertEqual(app.get_info_opts()["format"], "bestaudio/best")
 
     def test_outtmpl_defaults_to_download_folder(self):
         self.assertEqual(
@@ -114,6 +119,8 @@ class FindMp3Test(unittest.TestCase):
 class _FakeYDL:
     def __init__(self, result):
         self._result = result
+        self.extract_calls = []
+        self.process_calls = []
 
     def __enter__(self):
         return self
@@ -122,9 +129,16 @@ class _FakeYDL:
         return False
 
     def extract_info(self, url, download=False):
+        self.extract_calls.append((url, download))
         if isinstance(self._result, Exception):
             raise self._result
         return self._result
+
+    def process_info(self, info):
+        self.process_calls.append(info)
+        if isinstance(self._result, Exception):
+            raise self._result
+        return False
 
 
 class DownloadSingleVideoTest(unittest.TestCase):
@@ -164,6 +178,224 @@ class DownloadSingleVideoTest(unittest.TestCase):
         self.assertEqual(
             app.download_jobs["job"]["error"], "Failed to download video"
         )
+
+    def test_reuses_cached_info_without_extraction(self):
+        app.download_jobs["job"] = {"status": "queued", "progress": 0}
+        cached = {"title": "My Song"}
+        fake = _FakeYDL(cached)
+        with mock.patch.object(
+            app.yt_dlp, "YoutubeDL", return_value=fake
+        ), mock.patch.object(
+            app, "find_mp3", return_value=Path("/tmp/fake/song.mp3")
+        ), mock.patch.object(app.shutil, "move"), mock.patch.object(
+            app, "record_download"
+        ):
+            app.download_single_video(
+                "https://youtu.be/x", "job", "1.2.3.4", cached_info=cached
+            )
+
+        self.assertEqual(app.download_jobs["job"]["status"], "completed")
+        self.assertEqual(fake.extract_calls, [])
+        self.assertEqual(len(fake.process_calls), 1)
+
+    def test_cached_info_failure_falls_back_to_extraction(self):
+        app.download_jobs["job"] = {"status": "queued", "progress": 0}
+        cached = {"title": "Old"}
+
+        class FailingProcessYDL(_FakeYDL):
+            def process_info(self, info):
+                self.process_calls.append(info)
+                raise RuntimeError("stale cached info")
+
+        fake = FailingProcessYDL({"title": "Fresh"})
+        with mock.patch.object(
+            app.yt_dlp, "YoutubeDL", return_value=fake
+        ), mock.patch.object(
+            app, "find_mp3", return_value=Path("/tmp/fake/song.mp3")
+        ), mock.patch.object(app.shutil, "move"), mock.patch.object(
+            app, "record_download"
+        ):
+            app.download_single_video(
+                "https://youtu.be/x", "job", "1.2.3.4", cached_info=cached
+            )
+
+        self.assertEqual(app.download_jobs["job"]["status"], "completed")
+        self.assertEqual(len(fake.process_calls), 1)
+        self.assertEqual(fake.extract_calls, [("https://youtu.be/x", True)])
+        self.assertEqual(app.download_jobs["job"]["filename"], "Fresh.mp3")
+
+
+class InfoCacheTest(unittest.TestCase):
+    def setUp(self):
+        with app.info_cache_lock:
+            app.info_cache.clear()
+
+    def tearDown(self):
+        with app.info_cache_lock:
+            app.info_cache.clear()
+
+    def test_extract_info_cached_reuses_result(self):
+        fake = _FakeYDL({"title": "Song"})
+        with mock.patch.object(app.yt_dlp, "YoutubeDL", return_value=fake):
+            first = app.extract_info_cached("https://youtu.be/x")
+            second = app.extract_info_cached("https://youtu.be/x")
+
+        self.assertEqual(len(fake.extract_calls), 1)
+        self.assertEqual(first["title"], "Song")
+        self.assertEqual(second["title"], "Song")
+
+    def test_cached_info_returns_copy(self):
+        fake = _FakeYDL({"title": "Song"})
+        with mock.patch.object(app.yt_dlp, "YoutubeDL", return_value=fake):
+            first = app.extract_info_cached("https://youtu.be/x")
+            first["title"] = "Changed"
+            second = app.extract_info_cached("https://youtu.be/x")
+
+        self.assertEqual(len(fake.extract_calls), 1)
+        self.assertEqual(second["title"], "Song")
+
+    def test_equal_cache_keys_for_playlist_forms(self):
+        fake = _FakeYDL({"title": "Playlist", "_type": "playlist", "entries": []})
+        with mock.patch.object(app.yt_dlp, "YoutubeDL", return_value=fake):
+            app.extract_info_cached(
+                "https://www.youtube.com/watch?v=abc&list=PL1"
+            )
+            app.extract_info_cached("https://www.youtube.com/playlist?list=PL1")
+
+        self.assertEqual(len(fake.extract_calls), 1)
+
+    def test_expired_entry_is_removed(self):
+        fake = _FakeYDL({"title": "Old"})
+        with mock.patch.object(app.yt_dlp, "YoutubeDL", return_value=fake):
+            app.extract_info_cached("https://youtu.be/x")
+            with app.info_cache_lock:
+                for entry in app.info_cache.values():
+                    entry["timestamp"] -= app.INFO_CACHE_TTL_SECONDS + 1
+            app.extract_info_cached("https://youtu.be/x")
+
+        self.assertEqual(len(fake.extract_calls), 2)
+
+    def test_caching_new_entry_prunes_expired_entries(self):
+        with mock.patch.object(
+            app.yt_dlp, "YoutubeDL", return_value=_FakeYDL({"title": "Old"})
+        ):
+            app.extract_info_cached("https://youtu.be/old")
+        with app.info_cache_lock:
+            for entry in app.info_cache.values():
+                entry["timestamp"] -= app.INFO_CACHE_TTL_SECONDS + 1
+        with mock.patch.object(
+            app.yt_dlp, "YoutubeDL", return_value=_FakeYDL({"title": "New"})
+        ):
+            app.extract_info_cached("https://youtu.be/new")
+
+        with app.info_cache_lock:
+            self.assertEqual(list(app.info_cache.keys()), ["https://youtu.be/new"])
+
+
+class DownloadFlowReuseTest(unittest.TestCase):
+    def setUp(self):
+        app.download_jobs.clear()
+        app.download_history.clear()
+        with app.info_cache_lock:
+            app.info_cache.clear()
+        self.client = app.app.test_client()
+
+    def tearDown(self):
+        app.download_jobs.clear()
+        app.download_history.clear()
+        with app.info_cache_lock:
+            app.info_cache.clear()
+
+    def test_info_then_download_extracts_once_and_passes_info(self):
+        info = {
+            "_type": "video",
+            "id": "abc",
+            "title": "Song",
+            "duration": 100,
+            "thumbnail": "",
+            "uploader": "Artist",
+            "formats": [],
+        }
+        fake = _FakeYDL(info)
+        with mock.patch.object(
+            app, "validate_youtube_url", return_value=(True, "")
+        ), mock.patch.object(
+            app, "clean_old_downloads"
+        ), mock.patch.object(
+            app.yt_dlp, "YoutubeDL", return_value=fake
+        ), mock.patch.object(
+            app.download_executor, "submit"
+        ) as submit_mock:
+            info_resp = self.client.post(
+                "/api/info", json={"url": "https://youtu.be/abc"}
+            )
+            download_resp = self.client.post(
+                "/api/download", json={"url": "https://youtu.be/abc"}
+            )
+
+        self.assertEqual(info_resp.status_code, 200)
+        self.assertEqual(info_resp.get_json()["title"], "Song")
+        self.assertEqual(download_resp.status_code, 202)
+        self.assertEqual(len(fake.extract_calls), 1)
+        submit_mock.assert_called_once()
+        args = submit_mock.call_args.args
+        self.assertIs(args[0], app.download_single_video)
+        self.assertEqual(args[4]["title"], "Song")
+
+    def test_playlist_worker_uses_passed_info(self):
+        app.download_jobs["job"] = {"status": "queued", "progress": 0}
+        playlist_info = {
+            "_type": "playlist",
+            "title": "My Playlist",
+            "entries": [
+                {"url": "https://youtu.be/a", "title": "A"},
+            ],
+        }
+        fake = _FakeYDL({"title": "A"})
+        with mock.patch.object(
+            app.yt_dlp, "YoutubeDL", return_value=fake
+        ), mock.patch.object(
+            app, "find_mp3", return_value=Path("/tmp/fake/a.mp3")
+        ), mock.patch.object(app.shutil, "move"), mock.patch.object(
+            app, "record_download"
+        ):
+            app.download_playlist(
+                "https://www.youtube.com/playlist?list=PL1",
+                "job",
+                "1.2.3.4",
+                playlist_info=playlist_info,
+            )
+
+        self.assertEqual(app.download_jobs["job"]["status"], "completed")
+        self.assertEqual(fake.extract_calls, [("https://youtu.be/a", True)])
+
+    def test_playlist_worker_skips_missing_entries(self):
+        app.download_jobs["job"] = {"status": "queued", "progress": 0}
+        playlist_info = {
+            "_type": "playlist",
+            "title": "My Playlist",
+            "entries": [
+                None,
+                {"url": "https://youtu.be/a", "title": "A"},
+            ],
+        }
+        fake = _FakeYDL({"title": "A"})
+        with mock.patch.object(
+            app.yt_dlp, "YoutubeDL", return_value=fake
+        ), mock.patch.object(
+            app, "find_mp3", return_value=Path("/tmp/fake/a.mp3")
+        ), mock.patch.object(app.shutil, "move"), mock.patch.object(
+            app, "record_download"
+        ):
+            app.download_playlist(
+                "https://www.youtube.com/playlist?list=PL1",
+                "job",
+                "1.2.3.4",
+                playlist_info=playlist_info,
+            )
+
+        self.assertEqual(app.download_jobs["job"]["status"], "completed")
+        self.assertEqual(fake.extract_calls, [("https://youtu.be/a", True)])
 
 
 class DownloadStatusEndpointTest(unittest.TestCase):
@@ -205,7 +437,16 @@ class DownloadStatusEndpointTest(unittest.TestCase):
         self.assertEqual(data["error"], "Download failed")
 
 
+class SsrfGuardActivationTest(unittest.TestCase):
+    def test_app_installs_ssrf_guard_on_startup(self):
+        import url_validator
+
+        self.assertTrue(url_validator._SSRF_GUARD_INSTALLED)
+
+
 class FileEndpointTest(unittest.TestCase):
+    OWNER_IP = "127.0.0.1"
+
     def setUp(self):
         self.client = app.app.test_client()
         fd, self.tmp_file = tempfile.mkstemp(suffix=".mp3")
@@ -217,20 +458,53 @@ class FileEndpointTest(unittest.TestCase):
         if os.path.exists(self.tmp_file):
             os.unlink(self.tmp_file)
 
-    def test_completed_job_returns_file(self):
-        app.download_jobs["job-file"] = {
+    def _completed_job(self):
+        return {
             "status": "completed",
             "progress": 100,
             "file": self.tmp_file,
             "filename": "x.mp3",
+            "ip": self.OWNER_IP,
         }
-        resp = self.client.get("/api/download/job-file/file")
+
+    def test_completed_job_returns_file(self):
+        app.download_jobs["job-file"] = self._completed_job()
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": self.OWNER_IP},
+        )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data, b"fake-mp3")
 
+    def test_other_ip_is_forbidden(self):
+        app.download_jobs["job-file"] = self._completed_job()
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": "10.0.0.5"},
+        )
+        self.assertEqual(resp.status_code, 403)
+        self.assertNotIn(b"fake-mp3", resp.data)
+
+    def test_missing_owner_ip_is_forbidden(self):
+        job = self._completed_job()
+        del job["ip"]
+        app.download_jobs["job-file"] = job
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": self.OWNER_IP},
+        )
+        self.assertEqual(resp.status_code, 403)
+
     def test_not_ready_job_is_404(self):
-        app.download_jobs["job-file"] = {"status": "processing", "progress": 0}
-        resp = self.client.get("/api/download/job-file/file")
+        app.download_jobs["job-file"] = {
+            "status": "processing",
+            "progress": 0,
+            "ip": self.OWNER_IP,
+        }
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": self.OWNER_IP},
+        )
         self.assertEqual(resp.status_code, 404)
 
     def test_missing_file_is_404(self):
@@ -239,8 +513,12 @@ class FileEndpointTest(unittest.TestCase):
             "progress": 100,
             "file": "/nonexistent/file.mp3",
             "filename": "x.mp3",
+            "ip": self.OWNER_IP,
         }
-        resp = self.client.get("/api/download/job-file/file")
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": self.OWNER_IP},
+        )
         self.assertEqual(resp.status_code, 404)
 
 
