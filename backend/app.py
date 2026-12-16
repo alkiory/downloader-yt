@@ -1,6 +1,11 @@
 from flask import Flask, render_template, request, jsonify, send_file
 from flask_cors import CORS
-from url_validator import validate_youtube_url, is_playlist_url, normalize_playlist_url
+from url_validator import (
+    validate_youtube_url,
+    is_playlist_url,
+    normalize_playlist_url,
+    install_ssrf_guard,
+)
 from rate_limiter import get_client_ip, create_limiter
 import yt_dlp
 import os
@@ -23,6 +28,9 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
+
+# Validate YouTube DNS at fetch time to close the DNS-rebinding window.
+install_ssrf_guard()
 
 app = Flask(__name__)
 
@@ -184,12 +192,6 @@ def get_ydl_opts(output_path=None):
         "noplaylist": False,
         "concurrent_fragment_downloads": 4,
         "max_filesize": MAX_FILE_SIZE_MB * 1024 * 1024,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "web"],
-                "skip": ["hls", "dash", "translated_subs"],
-            }
-        },
     }
 
 
@@ -204,12 +206,6 @@ def get_info_opts():
         "no_color": True,
         "socket_timeout": 30,
         "retries": 3,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "web"],
-                "skip": ["hls", "dash", "translated_subs"],
-            }
-        },
     }
 
 
@@ -585,10 +581,15 @@ def get_download_status(job_id):
 @app.route("/api/download/<job_id>/file", methods=["GET"])
 def get_download_file(job_id):
     """Get the downloaded file"""
+    client_ip = get_client_ip()
+
     with jobs_lock:
         job = download_jobs.get(job_id)
         if not job or job["status"] != "completed":
             return jsonify({"error": "Download not ready"}), 404
+
+        if job.get("ip") != client_ip:
+            return jsonify({"error": "Forbidden"}), 403
 
         file_path = job.get("file")
         filename = job.get("filename", "download")

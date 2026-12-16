@@ -43,11 +43,11 @@ class GetYdlOptsTest(unittest.TestCase):
         self.assertTrue(opts["skip_unavailable_fragments"])
         self.assertEqual(opts["max_filesize"], app.MAX_FILE_SIZE_MB * 1024 * 1024)
 
-    def test_player_client_and_skip_list(self):
+    def test_does_not_force_player_client_or_skip_formats(self):
+        # Hardcoding old YouTube clients/formats breaks extraction when
+        # YouTube changes its streaming setup. Let yt-dlp choose defaults.
         for opts in (app.get_ydl_opts(), app.get_info_opts()):
-            yt = opts["extractor_args"]["youtube"]
-            self.assertEqual(yt["player_client"], ["android", "web"])
-            self.assertEqual(yt["skip"], ["hls", "dash", "translated_subs"])
+            self.assertNotIn("extractor_args", opts)
 
     def test_info_opts_flattens_playlist(self):
         self.assertEqual(app.get_info_opts()["extract_flat"], "in_playlist")
@@ -205,7 +205,16 @@ class DownloadStatusEndpointTest(unittest.TestCase):
         self.assertEqual(data["error"], "Download failed")
 
 
+class SsrfGuardActivationTest(unittest.TestCase):
+    def test_app_installs_ssrf_guard_on_startup(self):
+        import url_validator
+
+        self.assertTrue(url_validator._SSRF_GUARD_INSTALLED)
+
+
 class FileEndpointTest(unittest.TestCase):
+    OWNER_IP = "127.0.0.1"
+
     def setUp(self):
         self.client = app.app.test_client()
         fd, self.tmp_file = tempfile.mkstemp(suffix=".mp3")
@@ -217,20 +226,53 @@ class FileEndpointTest(unittest.TestCase):
         if os.path.exists(self.tmp_file):
             os.unlink(self.tmp_file)
 
-    def test_completed_job_returns_file(self):
-        app.download_jobs["job-file"] = {
+    def _completed_job(self):
+        return {
             "status": "completed",
             "progress": 100,
             "file": self.tmp_file,
             "filename": "x.mp3",
+            "ip": self.OWNER_IP,
         }
-        resp = self.client.get("/api/download/job-file/file")
+
+    def test_completed_job_returns_file(self):
+        app.download_jobs["job-file"] = self._completed_job()
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": self.OWNER_IP},
+        )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data, b"fake-mp3")
 
+    def test_other_ip_is_forbidden(self):
+        app.download_jobs["job-file"] = self._completed_job()
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": "10.0.0.5"},
+        )
+        self.assertEqual(resp.status_code, 403)
+        self.assertNotIn(b"fake-mp3", resp.data)
+
+    def test_missing_owner_ip_is_forbidden(self):
+        job = self._completed_job()
+        del job["ip"]
+        app.download_jobs["job-file"] = job
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": self.OWNER_IP},
+        )
+        self.assertEqual(resp.status_code, 403)
+
     def test_not_ready_job_is_404(self):
-        app.download_jobs["job-file"] = {"status": "processing", "progress": 0}
-        resp = self.client.get("/api/download/job-file/file")
+        app.download_jobs["job-file"] = {
+            "status": "processing",
+            "progress": 0,
+            "ip": self.OWNER_IP,
+        }
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": self.OWNER_IP},
+        )
         self.assertEqual(resp.status_code, 404)
 
     def test_missing_file_is_404(self):
@@ -239,8 +281,12 @@ class FileEndpointTest(unittest.TestCase):
             "progress": 100,
             "file": "/nonexistent/file.mp3",
             "filename": "x.mp3",
+            "ip": self.OWNER_IP,
         }
-        resp = self.client.get("/api/download/job-file/file")
+        resp = self.client.get(
+            "/api/download/job-file/file",
+            environ_base={"REMOTE_ADDR": self.OWNER_IP},
+        )
         self.assertEqual(resp.status_code, 404)
 
 
